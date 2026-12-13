@@ -69,6 +69,9 @@ var IMPORT_MAX_BYTES = 8 * 1024 * 1024;
 
 // 清档/导入之后、刷新之前，别再让还活着的 wasm 往里写，否则它会把刚清掉/刚导入的档盖回去。
 var suppressSave = false;
+// 读档兜底超时 ≠ 确定没有存档：此刻 Rust 已按「没存档」初始化新世界，
+// 再放自动保存写入，迟到的旧档会被新世界盖掉。锁上之后到刷新为止不再解锁。
+var saveWriteBlocked = false;
 var reloadDone = false;
 
 // DOM 按钮按下来的待取标志（Rust 每帧 take 一次，取走即清）
@@ -221,7 +224,9 @@ function openDb() {
     req.onblocked = function () { fail('IndexedDB 被别的页签占着（onblocked）'); };
   });
 
-  dbOpening = prom;
+  // 同步失败（indexedDB.open 直接抛）时 settleFail 跑在赋值之前，清不掉 prom；
+  // 这里按 settled 决定要不要缓存，否则一个已拒绝的 promise 会被缓存死。
+  dbOpening = settled ? null : prom;
   prom.then(function () {}, function () {}); // 没人接的 reject 别冒成 unhandledrejection
   return prom;
 }
@@ -330,6 +335,9 @@ function armLoadFallback() {
     if (saveState !== STATE_LOADING) return;
     // 还没落地就当没有存档：否则 Rust 一直等、画布静止、也不报错
     saveState = STATE_NONE;
+    // 但「读不到」不等于「没有」：锁住写入，迟到的旧档才不会新世界盖掉
+    saveWriteBlocked = true;
+    showFallback('读存档超时：本次已暂停自动保存，刷新后再试（避免旧存档被覆盖）。');
   }, LOAD_FALLBACK_MS);
 }
 
@@ -343,6 +351,7 @@ function loadSave() {
   openDb()
     .then(function (db) { return readStore(db); })
     .then(function (found) {
+      if (saveWriteBlocked) return; // 写入已锁：迟到的读不再改内存结论，保持和正在跑的世界一致
       if (found) {
         saveBytes = found instanceof Uint8Array ? found : new Uint8Array(found);
         if (saveState === STATE_LOADING) saveState = STATE_READY;
@@ -354,6 +363,7 @@ function loadSave() {
     })
     .catch(function () {
       idbOk = false;
+      if (saveWriteBlocked) return; // 同上：写入已锁时不再用兜底读改写内存结论
       var fb = lsRead();
       if (fb) { saveBytes = fb; if (saveState === STATE_LOADING) saveState = STATE_READY; }
       else if (saveState === STATE_LOADING) saveState = STATE_NONE;
@@ -364,6 +374,7 @@ function loadSave() {
 // IDB 写失败（配额、正在被清理）退回 localStorage，至少这次不丢。
 function putSave(bytes) {
   if (suppressSave) return Promise.resolve(false); // 清档/导入之后、刷新之前不再写
+  if (saveWriteBlocked) return Promise.resolve(false); // 读档不确定：锁写，等刷新
   pending++;
   var settled = false;
 
@@ -666,12 +677,12 @@ function registerBridge() {
       env.mcl_stick_geo = function (axis) {
         window.__MCL_CALLS = (window.__MCL_CALLS || [0, 0]);
         window.__MCL_CALLS[0] += 1;
-        var g = stickGeo();
-        var v = (axis === 1) ? stickCyRel(g) : (axis === 2 ? stickRRel(g) : stickCxRel(g));
+        var snap = stickGeoSnap();
+        var v = (axis === 1) ? (snap ? snap.cy : 0) : (axis === 2 ? (snap ? snap.r : 0) : (snap ? snap.cx : 0));
         if (axis === 0) {
           window.__MCL_CALLS[1] = Math.round(v);
           // 几何有了但盘还没接上（无头判据喂几何这条路）：现在就接，别等下一次 boot
-          if (!stickWired && g) wireStick();
+          if (!stickWired && snap && snap.g) wireStick();
         }
         return v;
       };
@@ -1153,6 +1164,15 @@ function tickHud() {
   }
 }
 
+// 主动派发的 resize 打标记：监听端靠它跳过自己派的事件，
+// 否则 applyRotate → fireResize → 监听 → applyRotate → 500ms 后再 fireResize…… 永远转下去。
+var syntheticResize = false;
+function notifyCanvasResize() {
+  if (syntheticResize) return;
+  syntheticResize = true;
+  try { fireResize(); } finally { syntheticResize = false; }
+}
+
 function fireResize() {
   // 胶水的 resize 处理挂在 window.onresize 上；派发一个 resize 事件就会走到它，
   // 比直接调那个函数稳（不用赌胶水已经赋过值），也不打断它自己的处理链。
@@ -1337,6 +1357,21 @@ function toCanvasY(v) { var k = canvasScale(); return (v - k[3]) * k[1]; }
 function stickCxRel(g) { return g ? (g.css ? toCanvasX(g.cx) : g.cx) : 0; }
 function stickCyRel(g) { return g ? (g.css ? toCanvasY(g.cy) : g.cy) : 0; }
 function stickRRel(g) { return g ? (g.css ? g.r * canvasScale()[0] : g.r) : 0; }
+
+// 几何快照：Rust 一帧里要问三次 mcl_stick_geo（圆 x、圆 y、半径），每次问都走一遍
+// getBoundingClientRect。合并成一帧一次读取，rAF 作废缓存；没有 rAF 就不缓存、退回旧行为。
+var stickGeoCache = null;
+function stickGeoSnap() {
+  if (stickGeoCache) return stickGeoCache;
+  var g = stickGeo();
+  if (!g) return null;
+  var snap = { g: g, cx: stickCxRel(g), cy: stickCyRel(g), r: stickRRel(g) };
+  if (window.requestAnimationFrame) {
+    stickGeoCache = snap;
+    requestAnimationFrame(function () { stickGeoCache = null; });
+  }
+  return snap; // 没有 rAF 就不缓存，每帧照旧读，行为不变
+}
 
 // 这个画布坐标是不是压在底栏那块 DOM 上。底栏也是 DOM：手指点上去浏览器根本不会把
 // 触摸交给画布，所以这条主要是防"格子挨着摇杆、按下被摇杆抢走"那种边界情况。
@@ -1599,9 +1634,9 @@ function applyRotate(on) {
     b.style.width = ''; b.style.height = ''; b.style.left = ''; b.style.top = '';
   }
   refreshRotRect();
-  fireResize();
+  notifyCanvasResize();
   setTimeout(function () { refreshRotRect(); }, 120);   // 胶水改完画布尺寸，rect 才是新的
-  setTimeout(function () { fireResize(); refreshRotRect(); }, 500);
+  setTimeout(function () { notifyCanvasResize(); refreshRotRect(); }, 500);
   fullLabel();
 }
 
@@ -1737,7 +1772,7 @@ function checkSaveBytes(bytes) {
   var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
   if (magic !== 'MCL1') return '文件头不是 MCL1';
   var ver = bytes[4];
-  if (ver !== 1 && ver !== 2) return '版本不认识（' + ver + '）';
+  if (ver !== 1 && ver !== 2 && ver !== 3) return '版本不认识（' + ver + '）';
   if (ver === 1) {
     // 头 17 字节：MCL1 + 版本 + 种子(4) + 原始长度(4) + 编码后长度(4)
     var bodyLen = bytes[13] + bytes[14] * 256 + bytes[15] * 65536 + bytes[16] * 16777216;
@@ -1990,7 +2025,7 @@ function wireButtons() {
       }, false);
       // 转屏/工具条收起会改视口尺寸，横屏模式要按新尺寸重新摆一遍
       window.addEventListener('resize', function () {
-        if (!rotMode || rotBusy) return;
+        if (syntheticResize || !rotMode || rotBusy) return; // 自己派发的那次不算
         rotBusy = true;
         applyRotate(true);
         setTimeout(function () { rotBusy = false; }, 250);

@@ -1,6 +1,6 @@
 {
-  "wasm": "mc-lite.ff73c47b63.wasm",
-  "bytes": 585835,
-  "gzip": 198233,
+  "wasm": "mc-lite.5f5be49900.wasm",
+  "bytes": 588213,
+  "gzip": 198790,
   "note": "wasm 本体体积；站点上浏览器还会再压一次，实际传输看 gzip/brotli"
 }

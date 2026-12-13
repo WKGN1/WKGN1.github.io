@@ -1092,10 +1092,33 @@ impl Game {
     }
 
     fn save_now(&mut self) {
-        let bytes = save::encode(&self.world, &self.inv_bytes());
+        let bytes = save::encode(&self.world, &self.inv_bytes(), self.player_pose());
         bridge::save_request(&bytes);
         self.save_dirty = false;
         self.save_timer = 0.0;
+    }
+
+    /// 玩家段：脚底中心 + 朝向。读档时人回到这里，而不是总在出生点重生。
+    fn player_pose(&self) -> [f32; 5] {
+        [
+            self.player.pos[0],
+            self.player.pos[1],
+            self.player.pos[2],
+            self.player.yaw,
+            self.player.pitch,
+        ]
+    }
+
+    /// 存档里的玩家段能不能直接用：有限数、在世界上（留半格余量）、视角不离谱。
+    /// 不合理的宁可丢——回到出生点永远比把人塞进虚空中或绕进 NaN 里强。
+    fn pose_is_usable(p: [f32; 5]) -> bool {
+        let [x, y, z, yaw, pitch] = p;
+        p.iter().all(|v| v.is_finite())
+            && (0.5..=world::SX as f32 - 0.5).contains(&x)
+            && (0.5..=world::SY as f32 + 2.0).contains(&y)
+            && (0.5..=world::SZ as f32 - 0.5).contains(&z)
+            && yaw.abs() < 100.0
+            && pitch.abs() < 2.0
     }
 
     fn push_hud(&mut self) {
@@ -1548,7 +1571,7 @@ fn apply_loaded_save(game: &mut Game) {
         Ok(Some(bytes)) => bytes,
     };
     match save::decode(&bytes) {
-        Ok((seed, raw, saved_inv)) => {
+        Ok((seed, raw, saved_inv, saved_pose)) => {
             let Some(w) = World::from_raw(seed, raw) else {
                 // 长度对不上等：世界建不起来，和坏档一样得按种子重来并覆盖掉它
                 game.world = World::new(SEED);
@@ -1559,7 +1582,16 @@ fn apply_loaded_save(game: &mut Game) {
             };
             game.world = w;
             game.player = Player::new(game.world.spawn());
-            // v2 才有的背包段。老档（v1）没有这段，照旧用创造那套；有段但不合格也给开局那套。
+            // v3 才有的玩家段。老档（v1/v2）没有，照旧在出生点起；有段但数值离谱也给出生点。
+            if let Some(p) = saved_pose {
+                if Game::pose_is_usable(p) {
+                    game.player.pos = [p[0], p[1], p[2]];
+                    game.player.yaw = p[3];
+                    game.player.pitch = p[4];
+                    game.player.vel = [0.0; 3]; // 落点重新站定，别带着存档里的速度飞
+                }
+            }
+            // v2 起才有的背包段。老档（v1）没有这段，照旧用创造那套；有段但不合格也给开局那套。
             if let Some(saved) = saved_inv {
                 if !game.load_inv(&saved) {
                     game.inv = inv::Inv::new_creative();

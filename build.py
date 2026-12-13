@@ -137,7 +137,12 @@ def md2html(md):
             i += 1; continue
 
         buf = []
+        start = i
         while i < len(lines) and lines[i].strip() and not BLOCK_START.match(lines[i]) and not HR.match(lines[i]):
+            buf.append(lines[i].strip()); i += 1
+        if i == start:
+            # 强制前进：命中 BLOCK_START 但进不了对应分支的行（比如落单的竖线 "|"），
+            # 不吞掉就会原地打转生成空 <p>，把构建进程内存吃光。
             buf.append(lines[i].strip()); i += 1
         blocks.append("<p>%s</p>" % inline(" ".join(buf)))
 
@@ -195,11 +200,12 @@ def load(conf):
                     continue
                 docs.append(read_doc(p, kind))
     docs.sort(key=lambda x: (x["date"], x["slug"]), reverse=True)
+    total_words = sum(d["words"] for d in docs)  # 草稿不展示，但字数照旧计入总数
+    docs = [d for d in docs if not d["draft"]]  # 草稿不进编号/分类/标签/页面生成
     for n, doc in enumerate(docs, 1):
         doc["no"] = "%03d" % (len(docs) - n + 1)
-    posts = [d for d in docs if d["kind"] == "post" and not d["draft"]]
-    notes = [d for d in docs if d["kind"] == "note" and not d["draft"]]
-    total_words = sum(d["words"] for d in docs)
+    posts = [d for d in docs if d["kind"] == "post"]
+    notes = [d for d in docs if d["kind"] == "note"]
     days = 0
     if conf.get("since"):
         try:

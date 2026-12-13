@@ -720,6 +720,37 @@ def scene_base(u):
     if "err" not in s1:
         log("存档", "刷新前那一刻的改动数也带过来了", changed_count(s) >= saved,
             "改动 %d → %d" % (saved, changed_count(s)))
+    # ── 存档 v3：刷新之后人还站在他走到的地方、朝他最后看的方向 ──
+    # 光走路不改世界 → 不触发自动存档，所以走到位之后必须再挖一刀把位置「盖」进存档。
+    # 往 S 走两秒：出生点西边地面有一格落差，走两步就掉下去，位移和视角都变了。
+    p0 = pose(s)
+    s.ev("window.__T.keydown('KeyS','s');")
+    time.sleep(2.0)
+    s.ev("window.__T.keyup('KeyS','s');")
+    time.sleep(0.8)
+    p1 = pose(s)
+    def d3(a, b):
+        return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+    moved = bool(p0 and p1 and d3(p1, p0) > 1.5)
+    n_a = changed_count(s)
+    for dy in (0, -150, 150):
+        if dy:
+            drag_look(s, W // 2, H // 2, dy)
+            time.sleep(0.3)
+        click(s, W // 2, H // 2, 0)
+        time.sleep(0.7)
+        if changed_count(s) > n_a:
+            break
+    p1b = pose(s)
+    time.sleep(4.5)                        # 自动存档 3 秒一轮，等位置写进去
+    fresh_boot(s, u, 0)
+    time.sleep(0.6)
+    p2 = pose(s)
+    fmt = lambda p: "%s" % [round(v, 1) for v in (p or [0, 0, 0, 0, 0])[:3]]
+    pose_ok = moved and bool(p1b and p2 and d3(p2, p1b) < 1.25)
+    log("存档", "刷新后的人还站在他走到的地方（v3 把位置视角存进去了）", pose_ok,
+        "出生 %s → 走到 %s 挖了一刀 → 刷新后 %s（落点允许 1.25 块内的物理落定）"
+        % (fmt(p0), fmt(p1b), fmt(p2)))
     s.ev("document.getElementById('btn-reset').click();")
     time.sleep(2.5)                        # 清档那条写存储是异步的，先等它落地
     dbs = db_state(s)
@@ -836,11 +867,17 @@ def scene_base(u):
     log("音效", "走路有脚步声、密度合理（按距离走：1.3 块一步，踩空/撞墙会清零重攒）",
         2 <= len(snd_step) <= 14,
         "走 2 秒出了 %d 个脚步事件 %s" % (len(snd_step), snd_step[:4]))
-    # 走完玩家已经离出生点六块远了（后面还有掉一格）：重新开机把人送回出生点。
-    # 存档 3 秒一轮，上面走完 2 秒、再等 1.5 秒，挖 B 那一刀的存档必然已落地。
-    # 回来后的状态和基线一致：出生点位姿 + 世界差一格（B 被挖）—— 正是存档段之后的样子。
-    time.sleep(1.5)
-    fresh_boot(s, u, 0)
+    # 走完玩家已经离出生点六块远了（后面还有掉一格）：把人送回出生点。
+    # v3 存档带位姿，单纯刷新会把人带回「走到的地方」而不是出生点——
+    # 所以走清档+重开这条：位姿和地形一起回到种子初始岛，后面各段的出发点才和基线一致。
+    s.ev("document.getElementById('btn-reset').click();")
+    time.sleep(2.5)                        # 清档那条写存储是异步的，先等它落地
+    s.go(u + "/game/index.html?autoplay=1")
+    s.ev(TOOL)
+    if not wait_boot(s, 40):
+        wait_boot(s, 20)
+    wait_hud(s)
+    time.sleep(0.5)
 
     # ── 交互：接下来要动视角了，这些用例只在同一个会话里比 ──
     if not wait_boot(s, 5):
@@ -2302,6 +2339,7 @@ def scene_static(u):
 
     RS, BK, PH, WK, MS, NZ = (src_of("main.rs"), src_of("blocks.rs"), src_of("phys.rs"),
                         src_of("world.rs"), src_of("mesh.rs"), src_of("noise.rs"))
+    SV = src_of("save.rs")
     LM = src_of("../game/web/loader.js")
     CS = src_of("../game/web/game.css")
     uv_decl = (re.search(r"varying \\w+ vec2 uv", RS) or ["", "读不到 main.rs"])[0] if RS else "读不到 main.rs"
@@ -2456,6 +2494,17 @@ def scene_static(u):
         ("材质分桶在 blocks.rs：同一桶共用一个音色",
          None if not BK else ("pub fn sound_class" in BK
                               and "GRASS | SNOW_GRASS | DIRT | SAND | SNOW" in BK), ""),
+        ("存档 v3 把玩家位置视角写进去，读档回到原处（不再次次出生点重生）",
+         None if not (RS and SV) else ("fn player_pose" in RS
+                                       and "const VERSION: u8 = 3" in SV
+                                       and "PLAYER_LEN" in SV
+                                       and "saved_pose" in RS), ""),
+        ("存档老版本兼容：v1/v2 没有玩家段，读档照旧回出生点而不是报错",
+         None if not SV else ("VERSION_INV: u8 = 2" in SV
+                              and "VERSION_OLD: u8 = 1" in SV
+                              and "let player = if is_v3" in SV), ""),
+        ("导入体检认 v3：新格式的存档文件不被『版本不认识』拒掉",
+         None if not LM else ("ver !== 3" in LM), ""),
     ]
     for item in checks:
         log("静态检查", item[0], item[1], item[2] if len(item) > 2 else "")
